@@ -1,0 +1,15 @@
+# frozen_string_literal: true
+
+require_relative "rrv/core/wire"
+require_relative "rrv/core/bus"
+require_relative "rrv/core/builder"
+require_relative "rrv/core/component"
+require_relative "rrv/netlist/flat_netlist"
+require_relative "rrv/netlist/compiler"
+require_relative "rrv/stdlib/gates"
+require_relative "rrv/stdlib/arithmetic"
+require_relative "rrv/stdlib/shifter"
+require_relative "rrv/stdlib/sequential"
+require_relative "rrv/sim/runner"
+require_relative "rrv/sim/vcd_tracer"
+require_relative "rrv/codegen/spinel_emitter"

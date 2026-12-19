@@ -1,0 +1,44 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "optparse"
+require_relative "../lib/rrv"
+
+options = {
+  chunk_size: RRV::Codegen::SpinelEmitter::DEFAULT_CHUNK_SIZE,
+  class_name: nil,
+  out: nil
+}
+
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: ruby bin/rrv-codegen [options] COMPONENT_CLASS"
+  opts.on("-o", "--out FILE", "Output Ruby file path") { |v| options[:out] = v }
+  opts.on("-c", "--class-name NAME", "Generated simulator class name") { |v| options[:class_name] = v }
+  opts.on("--chunk-size N", Integer, "NAND gates per method chunk (default: 4096)") { |v| options[:chunk_size] = v }
+  opts.on("-r", "--require FILE", "Require extra circuit file before compiling") { |v| require File.expand_path(v) }
+end
+
+parser.parse!(ARGV)
+
+target_name = ARGV[0]
+if target_name.nil?
+  warn parser.to_s
+  exit 1
+end
+
+klass = target_name.split("::").reduce(Object) { |mod, const_name| mod.const_get(const_name) }
+netlist = RRV::Netlist::Compiler.compile(klass)
+warn "[rrv-codegen] #{netlist.summary}"
+
+emitter = RRV::Codegen::SpinelEmitter.new(
+  netlist,
+  class_name: options[:class_name],
+  chunk_size: options[:chunk_size]
+)
+
+if options[:out]
+  emitter.save(options[:out])
+  warn "[rrv-codegen] Wrote #{options[:out]}"
+else
+  puts emitter.emit
+end
