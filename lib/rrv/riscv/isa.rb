@@ -14,6 +14,20 @@ module RRV
         t3: 28, t4: 29, t5: 30, t6: 31
       }.freeze
 
+      CSR_ALIASES = {
+        sstatus: 0x100, sie: 0x104, stvec: 0x105, scounteren: 0x106,
+        sscratch: 0x140, sepc: 0x141, scause: 0x142, stval: 0x143, sip: 0x144,
+        stimecmp: 0x14D, stimecmph: 0x15D, satp: 0x180,
+        mstatus: 0x300, misa: 0x301, medeleg: 0x302, mideleg: 0x303,
+        mie: 0x304, mtvec: 0x305, mcounteren: 0x306, menvcfg: 0x30A, menvcfgh: 0x31A,
+        mscratch: 0x340, mepc: 0x341, mcause: 0x342, mtval: 0x343, mip: 0x344,
+        pmpcfg0: 0x3A0, pmpaddr0: 0x3B0,
+        mcycle: 0xB00, minstret: 0xB02, mcycleh: 0xB80, minstreth: 0xB82,
+        cycle: 0xC00, time: 0xC01, instret: 0xC02,
+        cycleh: 0xC80, timeh: 0xC81, instreth: 0xC82,
+        mvendorid: 0xF11, marchid: 0xF12, mimpid: 0xF13, mhartid: 0xF14
+      }.freeze
+
       def self.assemble(base_addr: 0x8000_0000, &block)
         asm = new(base_addr: base_addr)
         asm.instance_eval(&block)
@@ -68,6 +82,29 @@ module RRV
       def or_(rd, rs1, rs2)  = emit_r(0x33, 0b110, 0x00, rd, rs1, rs2)
       def and_(rd, rs1, rs2) = emit_r(0x33, 0b111, 0x00, rd, rs1, rs2)
 
+      # --- RV32M (Multiply / Divide) ---
+      def mul(rd, rs1, rs2)    = emit_r(0x33, 0b000, 0x01, rd, rs1, rs2)
+      def mulh(rd, rs1, rs2)   = emit_r(0x33, 0b001, 0x01, rd, rs1, rs2)
+      def mulhsu(rd, rs1, rs2) = emit_r(0x33, 0b010, 0x01, rd, rs1, rs2)
+      def mulhu(rd, rs1, rs2)  = emit_r(0x33, 0b011, 0x01, rd, rs1, rs2)
+      def div(rd, rs1, rs2)    = emit_r(0x33, 0b100, 0x01, rd, rs1, rs2)
+      def divu(rd, rs1, rs2)   = emit_r(0x33, 0b101, 0x01, rd, rs1, rs2)
+      def rem(rd, rs1, rs2)    = emit_r(0x33, 0b110, 0x01, rd, rs1, rs2)
+      def remu(rd, rs1, rs2)   = emit_r(0x33, 0b111, 0x01, rd, rs1, rs2)
+
+      # --- RV32A (Atomics) ---
+      def lr_w(rd, rs1, aq: 0, rl: 0)            = emit_amo(0b00010, rd, rs1, :x0, aq: aq, rl: rl)
+      def sc_w(rd, rs2, rs1, aq: 0, rl: 0)       = emit_amo(0b00011, rd, rs1, rs2, aq: aq, rl: rl)
+      def amoswap_w(rd, rs2, rs1, aq: 0, rl: 0)  = emit_amo(0b00001, rd, rs1, rs2, aq: aq, rl: rl)
+      def amoadd_w(rd, rs2, rs1, aq: 0, rl: 0)   = emit_amo(0b00000, rd, rs1, rs2, aq: aq, rl: rl)
+      def amoxor_w(rd, rs2, rs1, aq: 0, rl: 0)   = emit_amo(0b00100, rd, rs1, rs2, aq: aq, rl: rl)
+      def amoand_w(rd, rs2, rs1, aq: 0, rl: 0)   = emit_amo(0b01100, rd, rs1, rs2, aq: aq, rl: rl)
+      def amoor_w(rd, rs2, rs1, aq: 0, rl: 0)    = emit_amo(0b01000, rd, rs1, rs2, aq: aq, rl: rl)
+      def amomin_w(rd, rs2, rs1, aq: 0, rl: 0)   = emit_amo(0b10000, rd, rs1, rs2, aq: aq, rl: rl)
+      def amomax_w(rd, rs2, rs1, aq: 0, rl: 0)   = emit_amo(0b10100, rd, rs1, rs2, aq: aq, rl: rl)
+      def amominu_w(rd, rs2, rs1, aq: 0, rl: 0)  = emit_amo(0b11000, rd, rs1, rs2, aq: aq, rl: rl)
+      def amomaxu_w(rd, rs2, rs1, aq: 0, rl: 0)  = emit_amo(0b11100, rd, rs1, rs2, aq: aq, rl: rl)
+
       # --- I-type ALU ---
       def addi(rd, rs1, imm)  = emit_i(0x13, 0b000, rd, rs1, imm)
       def slti(rd, rs1, imm)  = emit_i(0x13, 0b010, rd, rs1, imm)
@@ -105,10 +142,28 @@ module RRV
       def jal(rd, target)  = emit_j(0x6F, rd, target)
       def jalr(rd, rs1, offset = 0) = emit_i(0x67, 0b000, rd, rs1, offset)
 
-      # --- SYSTEM / MISC ---
-      def fence  = word32(0x0000_000F)
-      def ecall  = word32(0x0000_0073)
-      def ebreak = word32(0x0010_0073)
+      # --- SYSTEM / MISC / Zicsr / Privileged ---
+      def fence   = word32(0x0000_000F)
+      def fence_i = word32(0x0000_100F)
+      def ecall   = word32(0x0000_0073)
+      def ebreak  = word32(0x0010_0073)
+      def sret    = word32(0x1020_0073)
+      def wfi     = word32(0x1050_0073)
+      def mret    = word32(0x3020_0073)
+      def sfence_vma(rs1 = :x0, rs2 = :x0) = emit_r(0x73, 0b000, 0b0001001, :x0, rs1, rs2)
+
+      def csrrw(rd, csr_id, rs1)  = emit_i(0x73, 0b001, rd, rs1, resolve_csr(csr_id))
+      def csrrs(rd, csr_id, rs1)  = emit_i(0x73, 0b010, rd, rs1, resolve_csr(csr_id))
+      def csrrc(rd, csr_id, rs1)  = emit_i(0x73, 0b011, rd, rs1, resolve_csr(csr_id))
+      def csrrwi(rd, csr_id, imm) = word32(encode_i(0x73, 0b101, reg(rd), imm & 0x1F, resolve_csr(csr_id)))
+      def csrrsi(rd, csr_id, imm) = word32(encode_i(0x73, 0b110, reg(rd), imm & 0x1F, resolve_csr(csr_id)))
+      def csrrci(rd, csr_id, imm) = word32(encode_i(0x73, 0b111, reg(rd), imm & 0x1F, resolve_csr(csr_id)))
+
+      # Zicsr 擬似命令
+      def csrr(rd, csr_id)  = csrrs(rd, csr_id, :x0)
+      def csrw(csr_id, rs1) = csrrw(:x0, csr_id, rs1)
+      def csrs(csr_id, rs1) = csrrs(:x0, csr_id, rs1)
+      def csrc(csr_id, rs1) = csrrc(:x0, csr_id, rs1)
 
       # --- 便利な擬似命令 (Pseudo-instructions) ---
       def nop = addi(:x0, :x0, 0)
@@ -188,6 +243,26 @@ module RRV
 
       def resolve_offset(target, pc)
         target.is_a?(Symbol) ? (resolve_label(target) - pc) : target
+      end
+
+      def resolve_csr(csr_id)
+        case csr_id
+        when Integer
+          raise ArgumentError, "CSR address 0x#{csr_id.to_s(16)} out of 0..0xFFF" if csr_id < 0 || csr_id > 0xFFF
+
+          csr_id
+        when Symbol, String
+          CSR_ALIASES.fetch(csr_id.to_sym) do
+            raise ArgumentError, "Unknown CSR #{csr_id.inspect}"
+          end
+        else
+          raise TypeError, "Invalid CSR identifier #{csr_id.inspect}"
+        end
+      end
+
+      def emit_amo(funct5, rd, rs1, rs2, aq: 0, rl: 0)
+        f7 = ((funct5 & 0x1F) << 2) | ((aq & 1) << 1) | (rl & 1)
+        emit_r(0x2F, 0b010, f7, rd, rs1, rs2)
       end
 
       def emit_r(opcode, f3, f7, rd, rs1, rs2)

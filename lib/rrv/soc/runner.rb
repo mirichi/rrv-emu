@@ -2,28 +2,37 @@
 
 module RRV
   module Soc
-    # CRuby 上で NAND+DFF 製 Cpu32I ネットリストと外部 MemoryBus を結合して実行する SoC ランナー。
+    # CRuby 上で NAND+DFF 製 CPU ネットリスト (:rv32i または :rv32ima) と外部 MemoryBus を結合して実行する SoC ランナー。
     class Runner
-      RunResult = Struct.new(:reason, :cycles, :pc, :exit_code, :uart_output, keyword_init: true)
+      RunResult = Struct.new(:reason, :cycles, :pc, :priv, :exit_code, :uart_output, keyword_init: true)
 
       class << self
-        # Cpu32I のフラットネットリストをキャッシュして単体テストを高速化する
-        def default_cpu_netlist(reset_vector: MemoryBus::RAM_BASE)
+        def default_cpu_netlist(reset_vector: MemoryBus::RAM_BASE, core: :rv32i)
           @netlist_cache ||= {}
-          @netlist_cache[reset_vector] ||= Netlist::Compiler.compile(
-            Riscv::Cpu32I,
-            name: "Cpu32I",
-            reset_vector: reset_vector
-          )
+          key = [core, reset_vector]
+          @netlist_cache[key] ||= begin
+            klass = core == :rv32ima ? Riscv::Cpu32IMA : Riscv::Cpu32I
+            name  = core == :rv32ima ? "Cpu32IMA" : "Cpu32I"
+            Netlist::Compiler.compile(klass, name: name, reset_vector: reset_vector)
+          end
         end
       end
 
-      attr_reader :netlist, :cpu, :bus, :halt_reason
+      attr_reader :core, :netlist, :cpu, :bus, :halt_reason
 
-      def initialize(ram_bytes: 64 * 1024, reset_vector: MemoryBus::RAM_BASE, netlist: nil, uart_stream: nil)
-        @netlist = netlist || self.class.default_cpu_netlist(reset_vector: reset_vector)
+      def initialize(
+        core: :rv32i,
+        ram_bytes: 64 * 1024,
+        reset_vector: MemoryBus::RAM_BASE,
+        netlist: nil,
+        uart_stream: nil,
+        disk_bytes: nil
+      )
+        @core = core
+        @has_irq_pins = (core == :rv32ima)
+        @netlist = netlist || self.class.default_cpu_netlist(reset_vector: reset_vector, core: core)
         @cpu = Sim::Runner.new(@netlist)
-        @bus = MemoryBus.new(ram_bytes: ram_bytes, uart_stream: uart_stream)
+        @bus = MemoryBus.new(ram_bytes: ram_bytes, uart_stream: uart_stream, disk_bytes: disk_bytes)
         @bus.cycle_provider = -> { @cpu.cycle }
         @reg_dff_wires = build_reg_wire_index
         @halt_reason = nil
@@ -33,41 +42,63 @@ module RRV
         @cpu.cycle
       end
 
+      # 仮想 PC (:rv32ima は dbg_pc、:rv32i は imem_addr)
       def pc
-        @cpu.peek_raw(:imem_addr)
+        @has_irq_pins ? @cpu.peek_raw(:dbg_pc) : @cpu.peek_raw(:imem_addr)
       end
 
-      # 同期リセットパルスを 1 サイクル入れて PC と全レジスタを初期化する
+      def priv_mode
+        @has_irq_pins ? @cpu.peek_raw(:priv_mode) : 3
+      end
+
       def reset!
         @halt_reason = nil
         @bus.reset_io!
         @cpu.reset_state!
-        @cpu.set_inputs(reset: 1, stall: 0, imem_rdata: 0x0000_0013, dmem_rdata: 0)
+        init_in = { reset: 1, stall: 0, imem_rdata: 0x0000_0013, dmem_rdata: 0 }
+        if @has_irq_pins
+          init_in[:irq_msip] = 0
+          init_in[:irq_mtip] = 0
+          init_in[:irq_meip] = 0
+          init_in[:irq_seip] = 0
+        end
+        @cpu.set_inputs(**init_in)
         @cpu.clock_edge!
         @cpu.poke(:reset, 0)
+        @cpu.eval_comb
         self
       end
 
-      # 1 命令サイクルを実行する（通常命令は eval_comb 1回、LOAD命令のみデータ供給のため 2回）
       def step
-        cur_pc = @cpu.peek_raw(:imem_addr)
-        inst = @bus.fetch_inst32(cur_pc)
+        if @has_irq_pins
+          @cpu.poke(:irq_msip, @bus.irq_msip)
+          @cpu.poke(:irq_mtip, @bus.irq_mtip)
+          @cpu.poke(:irq_meip, @bus.irq_meip)
+          @cpu.poke(:irq_seip, @bus.irq_seip)
+          # Sv32 MMU の ITLB 変換結果を反映した物理 imem_addr を確定させてからフェッチする
+          @cpu.eval_comb
+        end
+
+        phys_imem_addr = @cpu.peek_raw(:imem_addr)
+        inst = @bus.fetch_inst32(phys_imem_addr)
 
         @cpu.poke(:imem_rdata, inst)
         @cpu.poke(:dmem_rdata, 0)
         @cpu.eval_comb
 
-        if @cpu.peek_raw(:illegal_inst) != 0
-          @halt_reason = :illegal_inst
-          return :illegal_inst
-        end
-        if @cpu.peek_raw(:trap_ecall) != 0
-          @halt_reason = :ecall
-          return :ecall
-        end
-        if @cpu.peek_raw(:trap_ebreak) != 0
-          @halt_reason = :ebreak
-          return :ebreak
+        unless @has_irq_pins
+          if @cpu.peek_raw(:illegal_inst) != 0
+            @halt_reason = :illegal_inst
+            return :illegal_inst
+          end
+          if @cpu.peek_raw(:trap_ecall) != 0
+            @halt_reason = :ecall
+            return :ecall
+          end
+          if @cpu.peek_raw(:trap_ebreak) != 0
+            @halt_reason = :ebreak
+            return :ebreak
+          end
         end
 
         if @cpu.peek_raw(:dmem_re) != 0
@@ -95,7 +126,6 @@ module RRV
         :ok
       end
 
-      # トラップ (ecall / ebreak / illegal_inst / finisher) または max_cycles まで連続実行する
       def run(max_cycles: 100_000)
         executed = 0
         reason = :max_cycles
@@ -120,13 +150,13 @@ module RRV
         RunResult.new(
           reason: reason,
           cycles: executed,
-          pc: pc,
+          pc: @has_irq_pins ? (@cpu.eval_comb && @cpu.peek_raw(:dbg_pc)) : @cpu.peek_raw(:imem_addr),
+          priv: @has_irq_pins ? @cpu.peek_raw(:priv_mode) : 3,
           exit_code: code,
           uart_output: @bus.uart_output
         )
       end
 
-      # 汎用レジスタ x0..x31 の現在値を DFF の q_wire から直接読み取る（符号なし 32bit）
       def reg(index_or_name)
         idx = resolve_reg_index(index_or_name)
         return 0 if idx.zero?
@@ -142,7 +172,6 @@ module RRV
         val
       end
 
-      # 汎用レジスタ x0..x31 の現在値を符号付き 32bit 整数として読み取る
       def reg_signed(index_or_name)
         u = reg(index_or_name)
         (u & 0x8000_0000) != 0 ? u - 0x1_0000_0000 : u

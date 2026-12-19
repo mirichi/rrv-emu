@@ -71,20 +71,32 @@ module RRV
       Bus.new(@wires.map { |w| ~w }, @builder)
     end
 
-    # ビット単位 AND
+    # ビット単位 AND (相手が整数定数の場合は x&0=GND, x&1=x の純粋配線により 0 ゲートで結線)
     def &(other)
+      if other.is_a?(Integer)
+        ws = @wires.each_with_index.map { |w, i| ((other >> i) & 1) == 1 ? w : @builder.gnd }
+        return Bus.new(ws, @builder)
+      end
       other_b = @builder.coerce_bus(other, width)
       Bus.new(@wires.each_with_index.map { |w, i| w & other_b.wires[i] }, @builder)
     end
 
-    # ビット単位 OR
+    # ビット単位 OR (相手が整数定数の場合は x|0=x, x|1=VCC の純粋配線により 0 ゲートで結線)
     def |(other)
+      if other.is_a?(Integer)
+        ws = @wires.each_with_index.map { |w, i| ((other >> i) & 1) == 1 ? @builder.vcc : w }
+        return Bus.new(ws, @builder)
+      end
       other_b = @builder.coerce_bus(other, width)
       Bus.new(@wires.each_with_index.map { |w, i| w | other_b.wires[i] }, @builder)
     end
 
-    # ビット単位 XOR
+    # ビット単位 XOR (相手が整数定数の場合は x^0=x [0 NAND], x^1=~x [1 NAND] に最適化)
     def ^(other)
+      if other.is_a?(Integer)
+        ws = @wires.each_with_index.map { |w, i| ((other >> i) & 1) == 1 ? ~w : w }
+        return Bus.new(ws, @builder)
+      end
       other_b = @builder.coerce_bus(other, width)
       Bus.new(@wires.each_with_index.map { |w, i| w ^ other_b.wires[i] }, @builder)
     end
@@ -129,6 +141,10 @@ module RRV
 
     # 一致比較回路: self == other のとき 1 (Wire) を返す
     def eq(other)
+      if other.is_a?(Integer)
+        terms = @wires.each_with_index.map { |w, i| ((other >> i) & 1) == 1 ? w : ~w }
+        return Bus.new(terms, @builder).reduce_and
+      end
       (self ^ @builder.coerce_bus(other, width)).zero?
     end
 

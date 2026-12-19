@@ -5,30 +5,35 @@ require "optparse"
 require_relative "../lib/rrv"
 
 options = {
-  ram_kb: 256,
-  max_cycles: 1_000_000,
+  core: :rv32ima,
+  ram_kb: 1024,
+  max_cycles: 5_000_000,
+  disk: nil,
   emit_spinel: nil
 }
 
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: ruby bin/rrv-sim [options] [program.bin]"
-  opts.on("--ram-kb KB", Integer, "RAM size in KB (default: 256)") { |v| options[:ram_kb] = v }
-  opts.on("--max-cycles N", Integer, "Maximum cycles to run (default: 1000000)") { |v| options[:max_cycles] = v }
-  opts.on("--emit-spinel FILE", "Emit standalone Spinel-compatible RV32I SoC Ruby file and exit") { |v| options[:emit_spinel] = v }
+  opts.on("--core CORE", "CPU core: rv32ima (default) or rv32i") { |v| options[:core] = v.to_sym }
+  opts.on("--ram-kb KB", Integer, "RAM size in KB (default: 1024)") { |v| options[:ram_kb] = v }
+  opts.on("--disk FILE", "VirtIO-blk disk image file") { |v| options[:disk] = v }
+  opts.on("--max-cycles N", Integer, "Maximum cycles to run (default: 5000000)") { |v| options[:max_cycles] = v }
+  opts.on("--emit-spinel FILE", "Emit standalone Spinel-compatible SoC Ruby file and exit") { |v| options[:emit_spinel] = v }
 end
 
 parser.parse!(ARGV)
 
-netlist = RRV::Soc::Runner.default_cpu_netlist
+netlist = RRV::Soc::Runner.default_cpu_netlist(core: options[:core])
 warn "[rrv-sim] #{netlist.summary}"
 
 if options[:emit_spinel]
   emitter = RRV::Soc::SpinelSocEmitter.new(
+    core: options[:core],
     netlist: netlist,
     ram_bytes: options[:ram_kb] * 1024
   )
   emitter.save(options[:emit_spinel])
-  warn "[rrv-sim] Wrote Spinel SoC source to #{options[:emit_spinel]}"
+  warn "[rrv-sim] Wrote Spinel SoC source (#{options[:core]}) to #{options[:emit_spinel]}"
   exit 0
 end
 
@@ -38,10 +43,13 @@ if bin_path.nil?
   exit 1
 end
 
+disk_bytes = options[:disk] ? File.binread(options[:disk]).bytes : nil
 soc = RRV::Soc::Runner.new(
+  core: options[:core],
   ram_bytes: options[:ram_kb] * 1024,
   netlist: netlist,
-  uart_stream: $stdout
+  uart_stream: $stdout,
+  disk_bytes: disk_bytes
 )
 soc.bus.load_binary(File.binread(bin_path))
 soc.reset!
@@ -52,7 +60,7 @@ dt = [Time.now.to_f - t0, 1e-6].max
 hz = (res.cycles / dt).to_i
 
 warn format(
-  "\n[rrv-sim] reason=%s cycles=%d pc=0x%08x exit_code=%s speed=%d Hz",
-  res.reason, res.cycles, res.pc, res.exit_code.inspect, hz
+  "\n[rrv-sim] reason=%s cycles=%d pc=0x%08x priv=%d exit_code=%s speed=%d Hz",
+  res.reason, res.cycles, res.pc, res.priv, res.exit_code.inspect, hz
 )
 exit(res.exit_code || 0)

@@ -34,8 +34,11 @@ module RRV
         q_bus = Bus.new(cells.map(&:q), @builder)
 
         loaded_bus = mux(load, q_bus, d)
-        init_bus = const(init_val, width: width)
-        next_bus = mux(reset, loaded_bus, init_bus)
+        next_bus = if init_val.zero?
+                     loaded_bus & (~reset).replicate(width)
+                   else
+                     mux(reset, loaded_bus, const(init_val, width: width))
+                   end
 
         width.times do |i|
           cells[i].connect_d(next_bus[i])

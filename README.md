@@ -18,13 +18,14 @@
   - ラベル解決・擬似命令対応の Ruby DSL ミニアセンブラ
   - 外部配列 RAM・16550A UART・CLINT `mtime`・SiFive Test Finisher を備えた `MemoryBus` と Spinel SoC 生成器
   - Spinel AOT 実機計測：**ビルド約 10.1 秒、実行速度 約 339.7 kHz（約 60.8 億 NAND 評価/秒）**
-- [ ] **Phase 3: OS 実行用拡張（RV32IMA + Zicsr + 特権仕様 + Sv32 MMU + 周辺機器）** *(Next)*
+- [x] **Phase 3: OS 実行用拡張（RV32IMA + Zicsr + 特権仕様 + Sv32 MMU + 周辺機器）**
   - マルチサイクル乗除算器（M 拡張：`MUL/MULH/MULHSU/MULHU/DIV/DIVU/REM/REMU`）
   - アトミック命令（A 拡張：`LR.W/SC.W` および `AMO*.W`）
-  - `Zicsr`・特権モード（M / S / U-mode）・トラップ / 割り込み制御（`ECALL/EBREAK/MRET/SRET`）
-  - Sv32 仮想メモリ（2 段ページテーブルウォーカー / TLB）および `Zifencei` / `SFENCE.VMA`
-  - 周辺機器拡張（CLINT `mtimecmp` タイマー割り込み、PLIC、VirtIO-blk）
-- [ ] **Phase 4: 既存軽量 OS のブート実証**（「1000行OS」/ FreeRTOS / `xv6-rv32`）
+  - `Zicsr`・特権モード（M / S / U-mode）・トラップ / 割り込み制御（`ECALL/EBREAK/MRET/SRET/WFI/SFENCE.VMA`）
+  - NAND+DFF 製 Sv32 ハードウェア MMU（ITLB / DTLB + 2 段ページテーブルウォーカー + 4MB Superpage + Page Fault 検出）
+  - 周辺機器拡張（CLINT `msip`/`mtimecmp` タイマー割り込み、PLIC、16550A DLAB/割り込み、VirtIO-blk）
+  - フルコア `Cpu32IMA`（**47,259 NAND + 2,112 DFF**）、Spinel AOT マルチバンク出力対応（**約 114 kHz / 約 53.9 億 NAND 評価/秒**）
+- [ ] **Phase 4: 既存軽量 OS のブート実証**（「1000行OS」/ FreeRTOS / `xv6-rv32`） *(Next)*
 - [ ] **Phase 5: 自作 UNIX ライクミニ OS の開発**
 - [ ] **Phase 6: RV32IM 向け自作 C コンパイラ・アセンブラ・リンカの開発**
 - [ ] **Phase 7: Ruby サブセット処理系の実装と NAND 製 CPU 上での Ruby 実行**
