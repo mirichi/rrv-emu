@@ -163,6 +163,29 @@ soc_path = "build/rv32i_soc.rb"
 File.binwrite(bin_path, bin)
 puts "[demo_rv32i] Assembled #{bin_path} (#{bin.bytesize} bytes)"
 
+# 100万サイクル規模の純粋CPUスループット計測用バイナリ (200,000 イテレーション × 5 命令 = 1,000,000 サイクル)
+bench_bin = Asm.assemble_bytes(base_addr: 0x8000_0000) do
+  li   :t0, 0           # acc = 0
+  li   :t1, 1           # i = 1
+  li   :t2, 200_001     # limit
+
+  label :hot_loop
+  add  :t0, :t0, :t1
+  slli :t3, :t1, 3
+  xor  :t0, :t0, :t3
+  addi :t1, :t1, 1
+  blt  :t1, :t2, :hot_loop
+
+  mv   :a0, :t0
+  li   :t4, 0x0010_0000
+  li   :t5, 0x5555
+  sw   :t5, :t4, 0
+  ecall
+end
+bench_bin_path = "build/bench_1m_cycles.bin"
+File.binwrite(bench_bin_path, bench_bin)
+puts "[demo_rv32i] Assembled #{bench_bin_path} (#{bench_bin.bytesize} bytes)"
+
 nl = RRV::Soc::Runner.default_cpu_netlist
 puts "[demo_rv32i] #{nl.summary}"
 

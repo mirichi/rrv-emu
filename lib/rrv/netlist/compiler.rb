@@ -197,7 +197,8 @@ module RRV
         @builder.nands.select { |g| reachable_gids[g.id] }
       end
 
-      # Kahn のアルゴリズムによるトポロジカルソート＋組み合わせループ検出＋論理段数算出
+      # モジュール構築順を維持する非再帰 Post-order DFS トポロジカルソート＋組み合わせループ検出＋論理段数算出。
+      # BFS (幅優先) と異なり同一サブ回路内の隣接ゲートが連続配置されるため、コード生成時のチャンク間ワイヤ数が最小化される。
       def topological_sort_and_depth(nands)
         # 初期状態で値が確定しているワイヤ（定数、外部入力、DFF出力）の深さは 0
         depth = {}
@@ -206,63 +207,67 @@ module RRV
         @builder.inputs.each { |p| p.wire_ids.each { |id| depth[id] = 0 } }
         @builder.dffs.each { |dff| depth[dff.q.id] = 0 }
 
-        active_out_set = {}
-        nands.each { |g| active_out_set[g.out_id] = true }
+        gate_by_out = {}
+        nands.each_with_index { |g, idx| gate_by_out[g.out_id] = idx }
 
-        in_degree = Array.new(nands.size, 0)
-        dependents = Hash.new { |h, k| h[k] = [] }
-        ready = []
-
-        nands.each_with_index do |g, idx|
-          ra = resolve_wire(g.a_id)
-          rb = resolve_wire(g.b_id)
-
-          deg = 0
-          if active_out_set[ra]
-            deg += 1
-            dependents[ra] << idx
-          end
-          if active_out_set[rb]
-            deg += 1
-            dependents[rb] << idx
-          end
-
-          in_degree[idx] = deg
-          ready << idx if deg.zero?
-        end
-
+        # 0: unvisited, 1: visiting (active DFS path), 2: visited (emitted)
+        state = Array.new(nands.size, 0)
         sorted = []
-        head = 0
-        while head < ready.size
-          idx = ready[head]
-          head += 1
-          g = nands[idx]
-          sorted << g
+        stack = []
 
-          ra = resolve_wire(g.a_id)
-          rb = resolve_wire(g.b_id)
-          da = depth.fetch(ra, 0)
-          db = depth.fetch(rb, 0)
-          depth[g.out_id] = (da >= db ? da : db) + 1
+        nands.size.times do |root_idx|
+          next unless state[root_idx].zero?
 
-          deps = dependents[g.out_id]
-          deps.each do |dep_idx|
-            in_degree[dep_idx] -= 1
-            ready << dep_idx if in_degree[dep_idx].zero?
+          stack << [root_idx, 0]
+          until stack.empty?
+            idx, phase = stack.pop
+            g = nands[idx]
+
+            if phase.zero?
+              next if state[idx] == 2
+              if state[idx] == 1
+                raise_cycle_error!(stack, idx, nands)
+              end
+
+              state[idx] = 1
+              stack << [idx, 1]
+
+              ra = resolve_wire(g.a_id)
+              rb = resolve_wire(g.b_id)
+
+              dep_b = gate_by_out[rb]
+              if dep_b
+                raise_cycle_error!(stack, dep_b, nands) if state[dep_b] == 1
+                stack << [dep_b, 0] if state[dep_b].zero?
+              end
+
+              dep_a = gate_by_out[ra]
+              if dep_a && dep_a != dep_b
+                raise_cycle_error!(stack, dep_a, nands) if state[dep_a] == 1
+                stack << [dep_a, 0] if state[dep_a].zero?
+              end
+            else
+              ra = resolve_wire(g.a_id)
+              rb = resolve_wire(g.b_id)
+              da = depth.fetch(ra, 0)
+              db = depth.fetch(rb, 0)
+              depth[g.out_id] = (da >= db ? da : db) + 1
+              state[idx] = 2
+              sorted << g
+            end
           end
-        end
-
-        if sorted.size != nands.size
-          loop_gates = []
-          nands.each_with_index do |g, idx|
-            loop_gates << @builder.wire_label(g.out_id) if in_degree[idx] > 0 && loop_gates.size < 10
-          end
-          raise CombinationalLoopError,
-                "Combinational feedback loop detected (#{nands.size - sorted.size} NAND gates in cycle, " \
-                "including: #{loop_gates.join(', ')})"
         end
 
         [sorted, depth]
+      end
+
+      def raise_cycle_error!(stack, back_idx, nands)
+        active_path = stack.select { |_, ph| ph == 1 }.map(&:first)
+        start_pos = active_path.index(back_idx) || 0
+        cycle_indices = active_path[start_pos..] || [back_idx]
+        labels = cycle_indices.first(10).map { |i| @builder.wire_label(nands[i].out_id) }
+        raise CombinationalLoopError,
+              "Combinational feedback loop detected (#{cycle_indices.size} NAND gates in cycle: #{labels.join(' -> ')})"
       end
 
       # 実体ワイヤを 0...num_wires に密に再採番して FlatNetlist を構築する
