@@ -8,7 +8,8 @@ set -euo pipefail
 
 SRC_RB="${1:?Usage: build_spinel.sh <input.rb> [output_bin] [opt_level]}"
 OUT_BIN="${2:-/tmp/rrv_$(basename "${SRC_RB}" .rb)}"
-OPT_LEVEL="${3:-3}"
+OPT_LEVEL="${3:-2}"
+JOBS="${JOBS:-$(nproc)}"
 
 SPINEL_DIR="${SPINEL_DIR:-${HOME}/spinel}"
 if [ -f "${SPINEL_DIR}/bin/spinel" ]; then
@@ -17,10 +18,12 @@ else
     SPINEL_BIN="spinel"
 fi
 
-echo "=== Spinel AOT Compiling: ${SRC_RB} (-O${OPT_LEVEL}) ==="
+echo "=== Spinel AOT Compiling: ${SRC_RB} (-O${OPT_LEVEL}, jobs=${JOBS}) ==="
 "${SPINEL_BIN}" \
     --warn-widen \
     --no-inline-hot \
+    --incremental \
+    "--jobs=${JOBS}" \
     "-O${OPT_LEVEL}" \
     "${SRC_RB}" \
     -o "${OUT_BIN}"

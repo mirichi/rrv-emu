@@ -1,0 +1,58 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "optparse"
+require_relative "../lib/rrv"
+
+options = {
+  ram_kb: 256,
+  max_cycles: 1_000_000,
+  emit_spinel: nil
+}
+
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: ruby bin/rrv-sim [options] [program.bin]"
+  opts.on("--ram-kb KB", Integer, "RAM size in KB (default: 256)") { |v| options[:ram_kb] = v }
+  opts.on("--max-cycles N", Integer, "Maximum cycles to run (default: 1000000)") { |v| options[:max_cycles] = v }
+  opts.on("--emit-spinel FILE", "Emit standalone Spinel-compatible RV32I SoC Ruby file and exit") { |v| options[:emit_spinel] = v }
+end
+
+parser.parse!(ARGV)
+
+netlist = RRV::Soc::Runner.default_cpu_netlist
+warn "[rrv-sim] #{netlist.summary}"
+
+if options[:emit_spinel]
+  emitter = RRV::Soc::SpinelSocEmitter.new(
+    netlist: netlist,
+    ram_bytes: options[:ram_kb] * 1024
+  )
+  emitter.save(options[:emit_spinel])
+  warn "[rrv-sim] Wrote Spinel SoC source to #{options[:emit_spinel]}"
+  exit 0
+end
+
+bin_path = ARGV[0]
+if bin_path.nil?
+  warn parser.to_s
+  exit 1
+end
+
+soc = RRV::Soc::Runner.new(
+  ram_bytes: options[:ram_kb] * 1024,
+  netlist: netlist,
+  uart_stream: $stdout
+)
+soc.bus.load_binary(File.binread(bin_path))
+soc.reset!
+
+t0 = Time.now.to_f
+res = soc.run(max_cycles: options[:max_cycles])
+dt = [Time.now.to_f - t0, 1e-6].max
+hz = (res.cycles / dt).to_i
+
+warn format(
+  "\n[rrv-sim] reason=%s cycles=%d pc=0x%08x exit_code=%s speed=%d Hz",
+  res.reason, res.cycles, res.pc, res.exit_code.inspect, hz
+)
+exit(res.exit_code || 0)

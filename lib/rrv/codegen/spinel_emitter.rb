@@ -13,7 +13,7 @@ module RRV
     #   ワイヤ生存区間 (Liveness) 解析によってチャンク内で完結する一時ワイヤを
     #   すべて配列アクセスなしのローカル変数 (C の CPU レジスタ変数) に昇格させる。
     class SpinelEmitter
-      DEFAULT_CHUNK_SIZE = 4096
+      DEFAULT_CHUNK_SIZE = 512
 
       def initialize(netlist, class_name: nil, chunk_size: DEFAULT_CHUNK_SIZE)
         @netlist = netlist
@@ -39,6 +39,7 @@ module RRV
         out << "  def initialize"
         out << "    @wires = Array.new(#{@netlist.num_wires}, 0)"
         out << "    @wires[1] = 1"
+        out << "    @next_dff = Array.new(#{[@netlist.dff_count, 1].max}, 0)"
         out << "    @cycle = 0"
         out << "    @dirty = 1"
         out << "    eval_comb"
@@ -147,8 +148,7 @@ module RRV
       def emit_output_getters(out)
         @netlist.outputs.each do |port|
           out << "  #: () -> Integer"
-          out << "  def get_#{port.name}"
-          out << "    eval_comb if @dirty != 0"
+          out << "  def get_#{port.name}_raw"
           out << "    w = @wires"
           if port.width == 1
             out << "    w[#{port.wire_ids[0]}]"
@@ -163,6 +163,13 @@ module RRV
             end
             out << "    acc"
           end
+          out << "  end"
+          out << ""
+
+          out << "  #: () -> Integer"
+          out << "  def get_#{port.name}"
+          out << "    eval_comb if @dirty != 0"
+          out << "    get_#{port.name}_raw"
           out << "  end"
           out << ""
 
@@ -194,22 +201,50 @@ module RRV
       end
 
       def emit_tick(out)
+        dff_chunk = 256
+        num_dff_chunks = (@netlist.dff_count + dff_chunk - 1) / dff_chunk
+
         out << "  #: () -> Integer"
-        out << "  def tick"
+        out << "  def clock_edge!"
         out << "    eval_comb if @dirty != 0"
         if @netlist.dff_count > 0
           out << "    w = @wires"
-          # 全 DFF の入力 d を先にローカル変数へ同時サンプリングしてから一斉に q を更新する
-          @netlist.dffs.each_with_index do |dff, idx|
-            out << "    nd_#{idx} = #{wire_read_from_array(dff.d_wire)}"
-          end
-          @netlist.dffs.each_with_index do |dff, idx|
-            out << "    w[#{dff.q_wire}] = nd_#{idx}"
-          end
+          out << "    nd = @next_dff"
+          num_dff_chunks.times { |c| out << "    sample_dff_#{c}(w, nd)" }
+          num_dff_chunks.times { |c| out << "    commit_dff_#{c}(w, nd)" }
           out << "    @dirty = 1"
-          out << "    eval_comb"
         end
         out << "    @cycle += 1"
+        out << "  end"
+        out << ""
+
+        num_dff_chunks.times do |c|
+          s = c * dff_chunk
+          e = [s + dff_chunk, @netlist.dff_count].min
+          out << "  #: (Array[Integer], Array[Integer]) -> void"
+          out << "  def sample_dff_#{c}(w, nd)"
+          (s...e).each do |idx|
+            dff = @netlist.dffs[idx]
+            out << "    nd[#{idx}] = #{wire_read_from_array(dff.d_wire)}"
+          end
+          out << "  end"
+          out << ""
+
+          out << "  #: (Array[Integer], Array[Integer]) -> void"
+          out << "  def commit_dff_#{c}(w, nd)"
+          (s...e).each do |idx|
+            dff = @netlist.dffs[idx]
+            out << "    w[#{dff.q_wire}] = nd[#{idx}]"
+          end
+          out << "  end"
+          out << ""
+        end
+
+        out << "  #: () -> Integer"
+        out << "  def tick"
+        out << "    clock_edge!"
+        out << "    eval_comb if @dirty != 0"
+        out << "    @cycle"
         out << "  end"
         out << ""
       end

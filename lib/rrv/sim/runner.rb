@@ -110,6 +110,39 @@ module RRV
         self
       end
 
+      # クロック立ち上がりエッジで全 DFF のみ同時更新し、次サイクルの組み合わせ再評価は
+      # 新しい外部入力（次サイクルの命令フェッチ等）がセットされるまで遅延させる高速メソッド。
+      def clock_edge!
+        eval_comb if @dirty
+
+        w = @wires
+        dffs = @dffs
+        nd = @next_dff
+        m = @dff_count
+
+        i = 0
+        while i < m
+          nd[i] = w[dffs[i].d_wire]
+          i += 1
+        end
+
+        i = 0
+        while i < m
+          w[dffs[i].q_wire] = nd[i]
+          i += 1
+        end
+
+        @cycle += 1
+        @dirty = true
+        self
+      end
+
+      # DFF 直結の出力ポートなど、組み合わせ再評価を発火させずに現在のワイヤ値をそのまま読み取る
+      def peek_raw(port_name)
+        port = fetch_output_port(port_name)
+        read_bus_unsigned(port.wire_ids)
+      end
+
       # クロック立ち上がりエッジを 1 回進める（全 DFF 同時サンプル -> 同時更新 -> 再評価）
       def tick
         eval_comb if @dirty

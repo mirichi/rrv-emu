@@ -14,7 +14,7 @@ parser = OptionParser.new do |opts|
   opts.banner = "Usage: ruby bin/rrv-codegen [options] COMPONENT_CLASS"
   opts.on("-o", "--out FILE", "Output Ruby file path") { |v| options[:out] = v }
   opts.on("-c", "--class-name NAME", "Generated simulator class name") { |v| options[:class_name] = v }
-  opts.on("--chunk-size N", Integer, "NAND gates per method chunk (default: 4096)") { |v| options[:chunk_size] = v }
+  opts.on("--chunk-size N", Integer, "NAND gates per method chunk (default: 512)") { |v| options[:chunk_size] = v }
   opts.on("-r", "--require FILE", "Require extra circuit file before compiling") { |v| require File.expand_path(v) }
 end
 
