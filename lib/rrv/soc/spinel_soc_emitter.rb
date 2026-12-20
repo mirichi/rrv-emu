@@ -13,9 +13,9 @@ module RRV
         chunk_size: Codegen::SpinelEmitter::DEFAULT_CHUNK_SIZE,
         embedded_words: nil
       )
-        @core = core
-        @is_ima = (core == :rv32ima)
-        @netlist = netlist || Runner.default_cpu_netlist(core: core)
+        @core = Runner.validate_core!(core)
+        @is_ima = (@core == :rv32ima)
+        @netlist = netlist || Runner.default_cpu_netlist(core: @core)
         @ram_bytes = ram_bytes
         @chunk_size = chunk_size
         @embedded_words = embedded_words || []

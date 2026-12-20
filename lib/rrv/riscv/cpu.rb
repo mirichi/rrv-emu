@@ -132,7 +132,7 @@ module RRV
                 dmem_addr: alu.y,
                 dmem_wdata: store_align.wdata,
                 dmem_wstrb: store_align.wstrb,
-                dmem_re: dec.is_load & not_reset,
+                dmem_re: dec.is_load & active,
                 dmem_we: do_store,
                 trap_ecall: dec.trap_ecall & not_reset,
                 trap_ebreak: dec.trap_ebreak & not_reset,

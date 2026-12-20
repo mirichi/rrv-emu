@@ -431,4 +431,264 @@ class TestRv32imaPrivMmu < Minitest::Test
     assert_equal "NAND".unpack1("V"), soc.reg(:s4)
     assert_equal 0, soc.reg(:s5)
   end
+
+  def test_amo_phase1_interrupt_does_not_double_apply
+    amo_pc = nil
+    words = Asm.assemble(base_addr: 0x8000_0000) do
+      la     :t0, :isr
+      csrw   :mtvec, :t0
+      li     :a1, 0x8000_2000
+      li     :t0, 100
+      sw     :t0, :a1, 0
+      li     :t1, 25
+      li     :s0, 0
+      li     :s1, 0
+
+      li     :t0, (1 << 3) # MSIE
+      csrw   :mie, :t0
+      csrrsi :x0, :mstatus, (1 << 3) # MIE
+
+      amo_pc = current_pc
+      amoadd_w :s0, :t1, :a1
+
+      li     :t5, 0x0010_0000
+      li     :t6, 0x5555
+      sw     :t6, :t5, 0
+
+      label :isr
+      addi   :s1, :s1, 1
+      li     :t2, 0x0200_0000
+      sw     :x0, :t2, 0 # clear CLINT msip
+      mret
+    end
+
+    soc = RRV::Soc::Runner.new(core: :rv32ima, ram_bytes: 128 * 1024)
+    soc.bus.load_words(words)
+    soc.reset!
+
+    injected = false
+    reason = :max_cycles
+    500.times do
+      if !injected && soc.pc == amo_pc
+        # Phase 0 を進めた直後 (= Phase 1 開始瞬間) に MSIP をアサート
+        st = soc.step
+        break reason = st if st != :ok
+
+        assert_equal amo_pc, soc.pc, "AMO should still be at amo_pc entering Phase 1"
+        soc.bus.write_data32(0x0200_0000, 1, 0xF)
+        injected = true
+        next
+      end
+      st = soc.step
+      if st != :ok
+        reason = st
+        break
+      end
+    end
+
+    assert injected, "Should have injected interrupt at AMO Phase 1"
+    assert_equal :finisher, reason
+    assert_equal 125, soc.bus.read_ram_u32(0x8000_2000) # 二重加算 (150) されていないこと
+    assert_equal 100, soc.reg(:s0)                      # 旧値が rd に書き戻されていること
+    assert_equal 1, soc.reg(:s1)                        # 割り込みが次命令境界で 1 回受理されていること
+  end
+
+  def test_mip_sip_no_hw_latch_and_mideleg_gate
+    soc, res, = run_ima do
+      # UART TX 割り込みを PLIC Context 1 (S-mode) に上げて irq_seip == 1 を作る
+      li   :t0, 0x0C00_0000
+      li   :t1, 1
+      sw   :t1, :t0, 10 * 4    # priority[UART0=10] = 1
+      li   :t0, 0x0C00_2080
+      li   :t1, (1 << 10)
+      sw   :t1, :t0, 0         # Context 1 enable UART0
+      li   :t0, 0x1000_0000
+      li   :t1, 2
+      sb   :t1, :t0, 1         # UART IER = THRI (bit 1)
+      li   :t1, 65             # 'A' を送信して TX IRQ を立てる
+      sb   :t1, :t0, 0
+
+      # 1. irq_seip == 1 の状態で M-mode が csrrs x0, mip, (1<<1) (SSIP のみセット)
+      csrrsi :x0, :mip, (1 << 1)
+      csrr   :s0, :mip         # bit 9 (SEIP) と bit 1 (SSIP) が立っているはず
+
+      # 2. UART IIR を読んで TX IRQ をクリア (irq_seip == 0 に戻る)
+      lbu    :t2, :t0, 2
+      csrr   :s1, :mip         # SEIP が永続ラッチされず bit 9 == 0 になっているはず!
+
+      # 3. mideleg[1] == 0 の状態で S-mode から sip に SSIP を書こうとしても無視される
+      csrw   :mip, :x0
+      csrw   :mideleg, :x0
+      li     :t3, (1 << 11)    # MPP = S
+      csrw   :mstatus, :t3
+      la     :t3, :s_phase1
+      csrw   :mepc, :t3
+      la     :t3, :m_after_s1
+      csrw   :mtvec, :t3
+      mret
+
+      label :s_phase1
+      csrrsi :x0, :sip, (1 << 1)
+      ecall                    # M-mode へ戻る
+
+      label :m_after_s1
+      csrr   :s2, :mip         # mideleg[1]==0 のため bit 1 == 0 のまま
+
+      # 4. mideleg[1] == 1 にしてから S-mode で sip に SSIP を書き込めること
+      li     :t3, (1 << 1)
+      csrw   :mideleg, :t3
+      li     :t3, (1 << 11)    # MPP = S
+      csrw   :mstatus, :t3
+      la     :t3, :s_phase2
+      csrw   :mepc, :t3
+      la     :t3, :m_after_s2
+      csrw   :mtvec, :t3
+      mret
+
+      label :s_phase2
+      csrrsi :x0, :sip, (1 << 1)
+      csrr   :s3, :sip         # bit 1 == 1
+      csrrci :x0, :sip, (1 << 1)
+      csrr   :s4, :sip         # bit 1 == 0
+      ecall
+
+      label :m_after_s2
+      li     :t5, 0x0010_0000
+      li     :t6, 0x5555
+      sw     :t6, :t5, 0
+    end
+
+    assert_equal :finisher, res.reason
+    assert_equal (1 << 9) | (1 << 1), soc.reg(:s0)
+    assert_equal (1 << 1), soc.reg(:s1)
+    assert_equal 0, soc.reg(:s2)
+    assert_equal (1 << 1), soc.reg(:s3)
+    assert_equal 0, soc.reg(:s4)
+  end
+
+  def test_mstatus_mprv_clear_and_mpp_warl
+    soc, res, = run_ima do
+      # 1. MPP に予約値 0b10 を書き込もうとしても旧値が維持される (WARL)
+      li   :t0, (0b01 << 11) # MPP = S
+      csrw :mstatus, :t0
+      li   :t1, (0b10 << 11) # 予約値 MPP = 0b10
+      csrw :mstatus, :t1
+      csrr :s0, :mstatus     # MPP は 0b01 のまま
+
+      # 2. MPRV=1, MPP=M で MRET したときは MPRV=1 が維持される
+      li   :t0, (1 << 17) | (0b11 << 11)
+      csrw :mstatus, :t0
+      la   :t0, :after_mret_m
+      csrw :mepc, :t0
+      mret
+
+      label :after_mret_m
+      csrr :s1, :mstatus     # bit 17 == 1
+
+      # 3. MPRV=1, MPP=S で MRET したときは MPRV=0 にクリアされる
+      li   :t0, (1 << 17) | (0b01 << 11)
+      csrw :mstatus, :t0
+      la   :t0, :after_mret_s
+      csrw :mepc, :t0
+      la   :t0, :m_from_s
+      csrw :mtvec, :t0
+      mret
+
+      label :after_mret_s
+      ecall                  # M-mode で mstatus を観測
+
+      label :m_from_s
+      csrr :s2, :mstatus     # bit 17 == 0
+
+      # 4. MPRV=1 のまま SRET した場合も MPRV=0 にクリアされる (M-mode から SRET 実行)
+      li   :t0, (1 << 17) | (1 << 8) # MPRV=1, SPP=S
+      csrw :mstatus, :t0
+      la   :t0, :after_sret
+      csrw :sepc, :t0
+      la   :t0, :m_from_sret
+      csrw :mtvec, :t0
+      sret
+
+      label :after_sret
+      ecall
+
+      label :m_from_sret
+      csrr :s3, :mstatus     # bit 17 == 0
+
+      li   :t5, 0x0010_0000
+      li   :t6, 0x5555
+      sw   :t6, :t5, 0
+    end
+
+    assert_equal :finisher, res.reason
+    assert_equal 0b01, (soc.reg(:s0) >> 11) & 0b11
+    assert_equal 1, (soc.reg(:s1) >> 17) & 1
+    assert_equal 0, (soc.reg(:s2) >> 17) & 1
+    assert_equal 0, (soc.reg(:s3) >> 17) & 1
+  end
+
+  def test_counters_sync_write_and_priv_csr_permissions
+    soc, res, = run_ima do
+      # 1. CLINT mtime と time CSR の同期確認 (lw mtime の直後に csrr time -> 差が 1)
+      li   :t0, 0x0200_BFF8
+      lw   :s0, :t0, 0
+      csrr :s1, :time
+
+      # 2. mcycle / minstret への書き込み反映と、マルチサイクル mul での差分確認
+      li   :t0, 1000
+      csrw :mcycle, :t0
+      csrr :s2, :mcycle # csrw のエッジで 1000 がラッチされるため直後の csrr では 1000
+
+      li   :t0, 500
+      csrw :minstret, :t0
+      li   :t1, 7
+      li   :t2, 9
+      mul  :t3, :t1, :t2
+      csrr :s3, :minstret # 500 + 3 (li, li, mul) = 503 (mul は 1 命令としてカウント)
+      csrr :s4, :mcycle   # mul の 33 サイクル分以上増えているはず
+
+      # 3. 権限チェック (mcounteren=0, menvcfgh=0, TVM=1, TW=1, TSR=1 で S-mode から各操作が Illegal Inst になる)
+      la   :t0, :m_trap_chk
+      csrw :mtvec, :t0
+      csrw :mcounteren, :x0
+      csrw :menvcfgh, :x0
+      li   :t0, (0b01 << 11) | (1 << 20) | (1 << 21) | (1 << 22) # MPP=S, TVM, TW, TSR
+      csrw :mstatus, :t0
+      la   :t0, :s_perm_tests
+      csrw :mepc, :t0
+      li   :s5, 0 # 発生した Illegal Instruction (cause=2) 回数
+      mret
+
+      label :s_perm_tests
+      csrr :t0, :time      # 1: mcounteren.TM=0
+      csrr :t0, :stimecmp  # 2: menvcfgh.STCE=0
+      csrr :t0, :satp      # 3: TVM=1
+      sfence_vma           # 4: TVM=1
+      wfi                  # 5: TW=1
+      sret                 # 6: TSR=1
+      ecall                # 7: 終了 (cause=9)
+
+      label :m_trap_chk
+      csrr :t1, :mcause
+      li   :t2, 2
+      bne  :t1, :t2, :m_trap_done
+      addi :s5, :s5, 1
+      csrr :t3, :mepc
+      addi :t3, :t3, 4
+      csrw :mepc, :t3
+      mret
+
+      label :m_trap_done
+      li   :t5, 0x0010_0000
+      li   :t6, 0x5555
+      sw   :t6, :t5, 0
+    end
+
+    assert_equal :finisher, res.reason
+    assert_equal 1, soc.reg(:s1) - soc.reg(:s0)
+    assert_equal 1000, soc.reg(:s2)
+    assert_equal 503, soc.reg(:s3)
+    assert_operator soc.reg(:s4) - soc.reg(:s2), :>=, 33
+    assert_equal 6, soc.reg(:s5)
+  end
 end

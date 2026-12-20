@@ -295,7 +295,19 @@ class TestRv32iCpu < Minitest::Test
     assert_equal mod::Rv32iSoc::STOP_ECALL, stop
     assert_equal 55, compiled_soc.exit_code
     assert_equal "OK\n", compiled_soc.uart_bytes.pack("C*")
-    # Runner は trap_ecall を検知したサイクルも executed に +1 カウントするため +1 差を確認
-    assert_equal res.cycles - 1, compiled_soc.executed_cycles
+    # Runner / SpinelSocEmitter ともに clock_edge! を進めた実サイクル数のみカウントし完全一致する
+    assert_equal res.cycles, compiled_soc.executed_cycles
+  end
+
+  def test_cpu32i_dmem_re_masked_when_stalled
+    nl = RRV::Soc::Runner.default_cpu_netlist(core: :rv32i)
+    sim = RRV::Sim::Runner.new(nl)
+    sim.set_inputs(reset: 1, stall: 0, imem_rdata: 0x0000_0013, dmem_rdata: 0)
+    sim.clock_edge!
+    sim.set_inputs(reset: 0, stall: 0, imem_rdata: 0x0000_2083) # lw x1, 0(x0)
+    assert_equal 1, sim.evaluate[:dmem_re]
+
+    sim.poke(:stall, 1)
+    assert_equal 0, sim.evaluate[:dmem_re]
   end
 end

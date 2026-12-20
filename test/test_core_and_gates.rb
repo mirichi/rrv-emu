@@ -133,4 +133,46 @@ class TestCoreAndGates < Minitest::Test
       end
     end
   end
+
+  def test_bus_eq_assembler_imm_and_core_validation
+    assert_raises(ArgumentError) do
+      RRV::Netlist::Compiler.build(name: "EqOverflow") do |b|
+        x = b.add_input(:x, width: 5)
+        b.add_output(:y, x.eq(0x20))
+      end
+    end
+
+    assert_raises(ArgumentError) do
+      RRV::Netlist::Compiler.build(name: "EqNegative") do |b|
+        x = b.add_input(:x, width: 5)
+        b.add_output(:y, x.eq(-1))
+      end
+    end
+
+    assert_raises(ArgumentError) do
+      RRV::Riscv::Assembler.assemble { addi(:a0, :x0, 2048) }
+    end
+
+    assert_raises(ArgumentError) do
+      RRV::Riscv::Assembler.assemble { addi(:a0, :x0, -2049) }
+    end
+
+    assert_raises(ArgumentError) do
+      RRV::Riscv::Assembler.assemble { sw(:a0, :sp, 2048) }
+    end
+
+    assert_raises(ArgumentError) do
+      RRV::Riscv::Assembler.assemble { srai(:a0, :a0, 32) }
+    end
+
+    # CSR アドレス 0xC00 / 0xF11 (> 2047) は符号なし 12bit なので通ること
+    words = RRV::Riscv::Assembler.assemble do
+      csrr(:a0, :mvendorid)
+      csrr(:a1, :cycle)
+    end
+    assert_equal 2, words.size
+
+    assert_raises(ArgumentError) { RRV::Soc::Runner.new(core: :rv32im) }
+    assert_raises(ArgumentError) { RRV::Soc::SpinelSocEmitter.new(core: :rv32im) }
+  end
 end

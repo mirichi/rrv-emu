@@ -19,13 +19,14 @@ module RRV
       PRIV_M = 0b11
 
       MISA_RV32IMASU = 0x4014_1101
-      MSTATUS_WMASK  = 0x000E_19AA # SIE(1), MIE(3), SPIE(5), MPIE(7), SPP(8), MPP(12:11), MPRV(17), SUM(18), MXR(19)
+      MSTATUS_WMASK  = 0x007E_19AA # SIE(1), MIE(3), SPIE(5), MPIE(7), SPP(8), MPP(12:11), MPRV(17), SUM(18), MXR(19), TVM(20), TW(21), TSR(22)
       SSTATUS_MASK   = 0x000C_0122 # SIE(1), SPIE(5), SPP(8), SUM(18), MXR(19)
       MIE_WMASK      = 0x0000_0AAA # SSIE(1), MSIE(3), STIE(5), MTIE(7), SEIE(9), MEIE(11)
       SIE_MASK       = 0x0000_0222 # SSIE(1), STIE(5), SEIE(9)
 
       input :reset
       input :commit_en       # マルチサイクル待ちや MMU ストール中でない命令完了/境界時に 1
+      input :irq_inhibit     # AMO Phase 1 等、非同期割り込みを次命令境界まで抑止するとき 1
       input :pc, width: 32
       input :inst, width: 32
 
@@ -81,15 +82,29 @@ module RRV
         priv_reg = Register.new(name: "priv", width: 2, init_val: PRIV_M, d: priv_next, load: vcc, reset: reset)
         cur_priv = priv_reg.q
 
-        # --- 64bit サイクルカウンタ ---
-        cyc_lo_next = @builder.new_bus(32, name: "cyc_lo_next")
-        cyc_hi_next = @builder.new_bus(32, name: "cyc_hi_next")
-        cyc_lo_reg = Register.new(name: "cycle_lo", width: 32, d: cyc_lo_next, load: vcc, reset: reset)
-        cyc_hi_reg = Register.new(name: "cycle_hi", width: 32, d: cyc_hi_next, load: vcc, reset: reset)
-        add_lo = RippleAdder.new(width: 32, a: cyc_lo_reg.q, b: 1, cin: 0)
-        add_hi = RippleAdder.new(width: 32, a: cyc_hi_reg.q, b: 0, cin: add_lo.cout)
-        cyc_lo_next.assign(add_lo.sum)
-        cyc_hi_next.assign(add_hi.sum)
+        # --- 64bit カウンタ群 (time / mcycle / minstret を分離) ---
+        # time / timeh: フリーランニング (CLINT mtime および Sstc stimecmp 比較元)
+        time_lo_next = @builder.new_bus(32, name: "time_lo_next")
+        time_hi_next = @builder.new_bus(32, name: "time_hi_next")
+        time_lo_reg = Register.new(name: "time_lo", width: 32, d: time_lo_next, load: vcc, reset: reset)
+        time_hi_reg = Register.new(name: "time_hi", width: 32, d: time_hi_next, load: vcc, reset: reset)
+        t_inc_lo, t_inc_hi = build_inc64(time_lo_reg.q, time_hi_reg.q)
+        time_lo_next.assign(t_inc_lo)
+        time_hi_next.assign(t_inc_hi)
+
+        # mcycle / mcycleh: 毎サイクル +1、CSR 書き込み対応
+        mcycle_lo_next = @builder.new_bus(32, name: "mcycle_lo_next")
+        mcycle_hi_next = @builder.new_bus(32, name: "mcycle_hi_next")
+        mcycle_lo_reg = Register.new(name: "mcycle_lo", width: 32, d: mcycle_lo_next, load: vcc, reset: reset)
+        mcycle_hi_reg = Register.new(name: "mcycle_hi", width: 32, d: mcycle_hi_next, load: vcc, reset: reset)
+        mc_inc_lo, mc_inc_hi = build_inc64(mcycle_lo_reg.q, mcycle_hi_reg.q)
+
+        # minstret / minstreth: 命令リタイア時のみ +1、CSR 書き込み対応
+        minstret_lo_next = @builder.new_bus(32, name: "minstret_lo_next")
+        minstret_hi_next = @builder.new_bus(32, name: "minstret_hi_next")
+        minstret_lo_reg = Register.new(name: "minstret_lo", width: 32, d: minstret_lo_next, load: vcc, reset: reset)
+        minstret_hi_reg = Register.new(name: "minstret_hi", width: 32, d: minstret_hi_next, load: vcc, reset: reset)
+        mi_inc_lo, mi_inc_hi = build_inc64(minstret_lo_reg.q, minstret_hi_reg.q)
 
         # --- CSR レジスタ群 (DFF) ---
         mstatus_next = @builder.new_bus(32, name: "mstatus_next")
@@ -126,36 +141,33 @@ module RRV
         mie_next.assign(mux(csr_we_valid, mie, mie_written))
 
         # mip / sip (ソフトウェア書き込み可能ビット SSIP=1, STIP=5, SEIP_sw=9 + 外部ピン + Sstc タイマー比較)
+        # csrrs / csrrc で外部ピン入力が mip_sw に永続ラッチされないよう、更新式は mip_sw 自身を基準にする
         mip_sw_next = @builder.new_bus(32, name: "mip_sw_next")
         mip_sw_reg  = Register.new(name: "mip_sw", width: 32, d: mip_sw_next, load: vcc, reset: reset)
         mip_sw = mip_sw_reg.q
         sel_mip = csr_addr.eq(0x344)
         sel_sip = csr_addr.eq(0x144)
-        mip_w_from_m = csr_wval & SIE_MASK # SSIP(1), STIP(5), SEIP(9)
-        mip_w_from_s = (mip_sw & (~0x0002 & 0xFFFF_FFFF)) | (csr_wval & 0x0002) # SSIP(1) のみ
-        mip_sw_written = mux(sel_sip, mux(sel_mip, mip_sw, mip_w_from_m), mip_w_from_s)
-        mip_sw_next.assign(mux(csr_we_valid, mip_sw, mip_sw_written))
 
-        # Sstc タイマー比較 (menvcfgh[31]==1 のとき cycle64 >= stimecmp64 で STIP アサート)
-        cmp_hi_lt = AdderSubtractor.new(width: 32, use_cla: false, a: cyc_hi_reg.q, b: stimecmph, sub: 1).sltu
-        cmp_hi_eq = cyc_hi_reg.q.eq(stimecmph)
-        cmp_lo_lt = AdderSubtractor.new(width: 32, use_cla: false, a: cyc_lo_reg.q, b: stimecmp, sub: 1).sltu
+        # Sstc タイマー比較 (menvcfgh[31]==1 のとき time64 >= stimecmp64 で STIP アサート)
+        cmp_hi_lt = AdderSubtractor.new(width: 32, use_cla: false, a: time_hi_reg.q, b: stimecmph, sub: 1).sltu
+        cmp_hi_eq = time_hi_reg.q.eq(stimecmph)
+        cmp_lo_lt = AdderSubtractor.new(width: 32, use_cla: false, a: time_lo_reg.q, b: stimecmp, sub: 1).sltu
         sstc_ge   = (~cmp_hi_lt) & ((~cmp_hi_eq) | (~cmp_lo_lt))
         sstc_stip = menvcfgh[31] & sstc_ge
 
         hw_mip = Bus.from_lsb(
-          gnd,                          # 0
-          mip_sw[1],                    # 1: SSIP
-          gnd,                          # 2
-          irq_msip,                     # 3: MSIP
-          gnd,                          # 4
-          mip_sw[5] | sstc_stip,        # 5: STIP
-          gnd,                          # 6
-          irq_mtip,                     # 7: MTIP
-          gnd,                          # 8
-          irq_seip | mip_sw[9],         # 9: SEIP
-          gnd,                          # 10
-          irq_meip,                     # 11: MEIP
+          gnd,                                     # 0
+          mip_sw[1],                               # 1: SSIP
+          gnd,                                     # 2
+          irq_msip,                                # 3: MSIP
+          gnd,                                     # 4
+          mux2(menvcfgh[31], mip_sw[5], sstc_stip), # 5: STIP (Sstc 有効時はハードウェア比較結果)
+          gnd,                                     # 6
+          irq_mtip,                                # 7: MTIP
+          gnd,                                     # 8
+          irq_seip | mip_sw[9],                    # 9: SEIP
+          gnd,                                     # 10
+          irq_meip,                                # 11: MEIP
           const(0, width: 20)
         )
 
@@ -180,10 +192,20 @@ module RRV
         is_pmp = top8.eq(0x3A) | top8.eq(0x3B) | top8.eq(0x3C) | top8.eq(0x3D) | top8.eq(0x3E)
         is_m_info_zero = csr_addr.eq(0xF11) | csr_addr.eq(0xF12) | csr_addr.eq(0xF13) | csr_addr.eq(0xF14)
 
-        hit_cyc_lo = csr_addr.eq(0xC00) | csr_addr.eq(0xC01) | csr_addr.eq(0xC02) |
-                     csr_addr.eq(0xB00) | csr_addr.eq(0xB02)
-        hit_cyc_hi = csr_addr.eq(0xC80) | csr_addr.eq(0xC81) | csr_addr.eq(0xC82) |
-                     csr_addr.eq(0xB80) | csr_addr.eq(0xB82)
+        hit_u_cycle   = csr_addr.eq(0xC00)
+        hit_u_time    = csr_addr.eq(0xC01)
+        hit_u_instret = csr_addr.eq(0xC02)
+        hit_u_cycleh   = csr_addr.eq(0xC80)
+        hit_u_timeh    = csr_addr.eq(0xC81)
+        hit_u_instreth = csr_addr.eq(0xC82)
+
+        hit_mcycle    = csr_addr.eq(0xB00)
+        hit_minstret  = csr_addr.eq(0xB02)
+        hit_mcycleh   = csr_addr.eq(0xB80)
+        hit_minstreth = csr_addr.eq(0xB82)
+
+        sel_stimecmp = csr_addr.eq(0x14D) | csr_addr.eq(0x15D)
+        sel_satp     = csr_addr.eq(0x180)
 
         hit_entries = [
           [csr_addr.eq(0x300), mstatus],
@@ -208,12 +230,16 @@ module RRV
           [csr_addr.eq(0x141), sepc],
           [csr_addr.eq(0x142), scause],
           [csr_addr.eq(0x143), stval],
-          [sel_sip,            hw_mip & SIE_MASK],
+          [sel_sip,            hw_mip & mideleg],
           [csr_addr.eq(0x14D), stimecmp],
           [csr_addr.eq(0x15D), stimecmph],
-          [csr_addr.eq(0x180), satp_val],
-          [hit_cyc_lo,         cyc_lo_reg.q],
-          [hit_cyc_hi,         cyc_hi_reg.q]
+          [sel_satp,           satp_val],
+          [hit_u_cycle | hit_mcycle,       mcycle_lo_reg.q],
+          [hit_u_cycleh | hit_mcycleh,     mcycle_hi_reg.q],
+          [hit_u_time,                     time_lo_reg.q],
+          [hit_u_timeh,                    time_hi_reg.q],
+          [hit_u_instret | hit_minstret,   minstret_lo_reg.q],
+          [hit_u_instreth | hit_minstreth, minstret_hi_reg.q]
         ]
 
         known_csr = is_pmp | is_m_info_zero
@@ -241,13 +267,51 @@ module RRV
         valid_csr_f3 = is_csrrw | is_csrrs | is_csrrc
 
         wants_write = is_csrrw | ((is_csrrs | is_csrrc) & (~src_zero))
-        csr_err = is_csr & ((~valid_csr_f3) | (~known_csr) | priv_lt_req | (is_ro_csr & wants_write))
 
-        # 特権命令の権限チェック (MRET は M のみ、SRET/WFI/SFENCE.VMA は M または S のみ)
         in_m = cur_priv.eq(PRIV_M)
+        in_s = cur_priv.eq(PRIV_S)
+        in_u = cur_priv.eq(PRIV_U)
         in_s_or_m = cur_priv[0] # S=01, M=11 はどちらも bit0==1, U=00 は bit0==0
+
+        mstatus_sie   = mstatus[1]
+        mstatus_mie   = mstatus[3]
+        mstatus_spie  = mstatus[5]
+        mstatus_mpie  = mstatus[7]
+        mstatus_spp   = mstatus[8]
+        mstatus_mpp   = mstatus[11..12]
+        mstatus_mprv  = mstatus[17]
+        mstatus_sum_b = mstatus[18]
+        mstatus_mxr_b = mstatus[19]
+        mstatus_tvm   = mstatus[20]
+        mstatus_tw    = mstatus[21]
+        mstatus_tsr   = mstatus[22]
+
+        # mcounteren / scounteren による S/U-mode カウンタ読み出し制限
+        any_u_cyc = hit_u_cycle | hit_u_cycleh
+        any_u_tim = hit_u_time | hit_u_timeh
+        any_u_ins = hit_u_instret | hit_u_instreth
+        hit_u_cnt = any_u_cyc | any_u_tim | any_u_ins
+        m_cnt_ok = (any_u_cyc & mcounteren[0]) | (any_u_tim & mcounteren[1]) | (any_u_ins & mcounteren[2])
+        s_cnt_ok = (any_u_cyc & scounteren[0]) | (any_u_tim & scounteren[1]) | (any_u_ins & scounteren[2])
+        counter_perm_err = hit_u_cnt & ((in_s & (~m_cnt_ok)) | (in_u & (~(m_cnt_ok & s_cnt_ok))))
+
+        # Sstc: S-mode からの stimecmp/stimecmph アクセスは menvcfgh.STCE=1 かつ mcounteren.TM=1 のみ許可
+        sstc_perm_err = sel_stimecmp & in_s & ((~menvcfgh[31]) | (~mcounteren[1]))
+
+        # mstatus.TVM=1 のとき S-mode からの satp アクセスを禁止
+        tvm_satp_err = sel_satp & in_s & mstatus_tvm
+
+        csr_err = is_csr & (
+          (~valid_csr_f3) | (~known_csr) | priv_lt_req | (is_ro_csr & wants_write) |
+          counter_perm_err | sstc_perm_err | tvm_satp_err
+        )
+
+        # 特権命令の権限チェック (MRET は M のみ、SRET/WFI/SFENCE.VMA は M または S のみ、TVM/TW/TSR も検査)
         priv_cmd_err = (cmd_mret & (~in_m)) |
-                       ((cmd_sret | cmd_wfi | cmd_sfence_vma) & (~in_s_or_m))
+                       ((cmd_sret | cmd_wfi | cmd_sfence_vma) & (~in_s_or_m)) |
+                       (cmd_sret & in_s & mstatus_tsr) |
+                       (cmd_wfi & in_s & mstatus_tw) |
+                       (cmd_sfence_vma & in_s & mstatus_tvm)
 
         any_csr_illegal = csr_err | priv_cmd_err
 
@@ -256,20 +320,20 @@ module RRV
                         src_val)
         csr_wval.assign(calc_wval)
 
+        # mip_sw 更新は hw_mip ではなく mip_sw 自身を基準にし、sip 書き込みは mideleg[1]==1 時のみ SSIP を許可
+        mip_calc_wval = mux(is_csrrw,
+                            mux(is_csrrs, mip_sw & (~src_val), mip_sw | src_val),
+                            src_val)
+        mip_w_from_m = mip_calc_wval & SIE_MASK # SSIP(1), STIP(5), SEIP(9)
+        sip_ssip_bit = mux2(mideleg[1], mip_sw[1], mip_calc_wval[1])
+        mip_w_from_s = Bus.from_lsb(mip_sw[0], sip_ssip_bit, mip_sw[2..31])
+        mip_sw_written = mux(sel_sip, mux(sel_mip, mip_sw, mip_w_from_m), mip_w_from_s)
+        mip_sw_next.assign(mux(csr_we_valid, mip_sw, mip_sw_written))
+
         # --- 非同期割り込み判定 (命令境界 commit_en==1 で受付) ---
         pending = hw_mip & mie
         m_irqs  = pending & (~mideleg)
         s_irqs  = pending & mideleg
-
-        mstatus_sie  = mstatus[1]
-        mstatus_mie  = mstatus[3]
-        mstatus_spie = mstatus[5]
-        mstatus_mpie = mstatus[7]
-        mstatus_spp  = mstatus[8]
-        mstatus_mpp  = mstatus[11..12]
-        mstatus_mprv = mstatus[17]
-        mstatus_sum_b = mstatus[18]
-        mstatus_mxr_b = mstatus[19]
 
         m_irq_en = (~in_m) | mstatus_mie
         s_irq_en = (~in_m) & ((~cur_priv.eq(PRIV_S)) | mstatus_sie)
@@ -324,8 +388,9 @@ module RRV
         end
 
         # 非同期割り込みは同期例外より優先（命令実行前にトラップするため）
-        irq_fire  = commit_en & has_irq
-        sync_fire = commit_en & (~has_irq) & has_sync_exc
+        eff_has_irq = has_irq & (~irq_inhibit)
+        irq_fire  = commit_en & eff_has_irq
+        sync_fire = commit_en & (~eff_has_irq) & has_sync_exc
         trap_fire = (irq_fire | sync_fire) & (~reset)
 
         final_code4 = mux(irq_fire, sync_code, irq_code)
@@ -342,9 +407,19 @@ module RRV
         do_csr_write = commit_en & (~trap_fire) & is_csr & (~any_csr_illegal) & wants_write
         csr_we_valid.assign(do_csr_write)
 
+        # mcycle / minstret の更新結線
+        mcycle_lo_next.assign(mux(do_csr_write & hit_mcycle,  mc_inc_lo, csr_wval))
+        mcycle_hi_next.assign(mux(do_csr_write & hit_mcycleh, mc_inc_hi, csr_wval))
+
+        inst_retire = commit_en & (~trap_fire)
+        mi_step_lo = mux(inst_retire, minstret_lo_reg.q, mi_inc_lo)
+        mi_step_hi = mux(inst_retire, minstret_hi_reg.q, mi_inc_hi)
+        minstret_lo_next.assign(mux(do_csr_write & hit_minstret,  mi_step_lo, csr_wval))
+        minstret_hi_next.assign(mux(do_csr_write & hit_minstreth, mi_step_hi, csr_wval))
+
         # MRET / SRET 実行信号
         exec_mret = commit_en & (~trap_fire) & cmd_mret & in_m
-        exec_sret = commit_en & (~trap_fire) & cmd_sret & in_s_or_m
+        exec_sret = commit_en & (~trap_fire) & cmd_sret & in_s_or_m & (~(in_s & mstatus_tsr))
         xret_fire = (exec_mret | exec_sret) & (~reset)
 
         # --- 特権モード priv の更新 ---
@@ -357,17 +432,22 @@ module RRV
         priv_next.assign(next_p)
 
         # --- mstatus の更新 (CSR書き込み / MRET / SRET / Trap to S / Trap to M) ---
-        ms_from_m = (mstatus & (~MSTATUS_WMASK & 0xFFFF_FFFF)) |
-                    (csr_wval & MSTATUS_WMASK)
+        # MPP は WARL: 予約値 0b10 を書こうとした場合は元の値を維持する
+        mpp_is_reserved = csr_wval[11..12].eq(0b10)
+        eff_new_mpp = mux(mpp_is_reserved, csr_wval[11..12], mstatus_mpp)
+        ms_from_m_raw = (mstatus & (~MSTATUS_WMASK & 0xFFFF_FFFF)) |
+                        (csr_wval & MSTATUS_WMASK)
+        ms_from_m = replace_mstatus_fields(ms_from_m_raw, mpp: eff_new_mpp)
         ms_from_s = (mstatus & (~SSTATUS_MASK & 0xFFFF_FFFF)) |
                     (csr_wval & SSTATUS_MASK)
         ms_csr = mux(csr_addr.eq(0x100), mux(csr_addr.eq(0x300), mstatus, ms_from_m), ms_from_s)
         ms_next = mux(do_csr_write, mstatus, ms_csr)
 
-        # MRET: MIE <= MPIE, MPIE <= 1, MPP <= 00
-        ms_mret = replace_mstatus_fields(ms_next, mie: mstatus_mpie, mpie: vcc, mpp: const(PRIV_U, width: 2))
-        # SRET: SIE <= SPIE, SPIE <= 1, SPP <= 0
-        ms_sret = replace_mstatus_fields(ms_next, sie: mstatus_spie, spie: vcc, spp: gnd)
+        # MRET: MIE <= MPIE, MPIE <= 1, MPP <= 00, MPRV <= (MPP == M ? MPRV : 0)
+        mret_mprv = mstatus_mprv & mstatus_mpp.eq(PRIV_M)
+        ms_mret = replace_mstatus_fields(mstatus, mie: mstatus_mpie, mpie: vcc, mpp: const(PRIV_U, width: 2), mprv: mret_mprv)
+        # SRET: SIE <= SPIE, SPIE <= 1, SPP <= 0, MPRV <= 0
+        ms_sret = replace_mstatus_fields(mstatus, sie: mstatus_spie, spie: vcc, spp: gnd, mprv: gnd)
         # Trap to S: SPIE <= SIE, SIE <= 0, SPP <= cur_priv[0]
         ms_tr_s = replace_mstatus_fields(mstatus, spie: mstatus_sie, sie: gnd, spp: cur_priv[0])
         # Trap to M: MPIE <= MIE, MIE <= 0, MPP <= cur_priv
@@ -410,7 +490,7 @@ module RRV
         data_priv = mux(in_m & mstatus_mprv, cur_priv, mstatus_mpp)
 
         flush_sig = commit_en & (~trap_fire) &
-                    ((cmd_sfence_vma & in_s_or_m) | (do_csr_write & csr_addr.eq(0x180)))
+                    ((cmd_sfence_vma & in_s_or_m & (~(in_s & mstatus_tvm))) | (do_csr_write & sel_satp))
 
         connect priv: cur_priv,
                 eff_data_priv: data_priv,
@@ -420,7 +500,7 @@ module RRV
                 tlb_flush: flush_sig,
                 csr_rdata: rdata_acc,
                 csr_illegal: any_csr_illegal,
-                irq_pending: has_irq,
+                irq_pending: eff_has_irq,
                 take_trap: trap_fire,
                 do_xret: xret_fire,
                 trap_pc: target_pc
@@ -467,7 +547,22 @@ module RRV
         [any, code]
       end
 
-      def replace_mstatus_fields(base, sie: nil, mie: nil, spie: nil, mpie: nil, spp: nil, mpp: nil)
+      def build_inc64(lo, hi)
+        carry = vcc
+        lo_wires = Array.new(32) do |i|
+          ha = HalfAdder.new(a: lo[i], b: carry)
+          carry = ha.cout
+          ha.sum
+        end
+        hi_wires = Array.new(32) do |i|
+          ha = HalfAdder.new(a: hi[i], b: carry)
+          carry = ha.cout
+          ha.sum
+        end
+        [Bus.new(lo_wires, @builder), Bus.new(hi_wires, @builder)]
+      end
+
+      def replace_mstatus_fields(base, sie: nil, mie: nil, spie: nil, mpie: nil, spp: nil, mpp: nil, mprv: nil)
         ws = base.to_wires.dup
         ws[1]  = sie    if sie
         ws[3]  = mie    if mie
@@ -478,6 +573,7 @@ module RRV
           ws[11] = mpp[0]
           ws[12] = mpp[1]
         end
+        ws[17] = mprv   if mprv
         Bus.new(ws, @builder)
       end
     end

@@ -5,9 +5,19 @@ module RRV
     # CRuby 上で NAND+DFF 製 CPU ネットリスト (:rv32i または :rv32ima) と外部 MemoryBus を結合して実行する SoC ランナー。
     class Runner
       RunResult = Struct.new(:reason, :cycles, :pc, :priv, :exit_code, :uart_output, keyword_init: true)
+      VALID_CORES = %i[rv32i rv32ima].freeze
 
       class << self
+        def validate_core!(core)
+          unless VALID_CORES.include?(core)
+            raise ArgumentError, "Unknown core #{core.inspect} (expected one of #{VALID_CORES.inspect})"
+          end
+
+          core
+        end
+
         def default_cpu_netlist(reset_vector: MemoryBus::RAM_BASE, core: :rv32i)
+          validate_core!(core)
           @netlist_cache ||= {}
           key = [core, reset_vector]
           @netlist_cache[key] ||= begin
@@ -28,12 +38,13 @@ module RRV
         uart_stream: nil,
         disk_bytes: nil
       )
-        @core = core
-        @has_irq_pins = (core == :rv32ima)
-        @netlist = netlist || self.class.default_cpu_netlist(reset_vector: reset_vector, core: core)
+        @core = self.class.validate_core!(core)
+        @has_irq_pins = (@core == :rv32ima)
+        @netlist = netlist || self.class.default_cpu_netlist(reset_vector: reset_vector, core: @core)
         @cpu = Sim::Runner.new(@netlist)
         @bus = MemoryBus.new(ram_bytes: ram_bytes, uart_stream: uart_stream, disk_bytes: disk_bytes)
-        @bus.cycle_provider = -> { @cpu.cycle }
+        @executed_cycles = 0
+        @bus.cycle_provider = -> { @executed_cycles }
         @reg_dff_wires = build_reg_wire_index
         @halt_reason = nil
       end
@@ -53,6 +64,7 @@ module RRV
 
       def reset!
         @halt_reason = nil
+        @executed_cycles = 0
         @bus.reset_io!
         @cpu.reset_state!
         init_in = { reset: 1, stall: 0, imem_rdata: 0x0000_0013, dmem_rdata: 0 }
@@ -117,6 +129,7 @@ module RRV
         end
 
         @cpu.clock_edge!
+        @executed_cycles += 1
 
         if @bus.halted
           @halt_reason = :finisher
@@ -131,7 +144,7 @@ module RRV
         reason = :max_cycles
         while executed < max_cycles
           st = step
-          executed += 1
+          executed += 1 if st == :ok || st == :finisher
           if st != :ok
             reason = st
             break
@@ -147,10 +160,13 @@ module RRV
                  nil
                end
 
+        @cpu.eval_comb if @has_irq_pins
+        cur_pc = pc
+
         RunResult.new(
           reason: reason,
           cycles: executed,
-          pc: @has_irq_pins ? (@cpu.eval_comb && @cpu.peek_raw(:dbg_pc)) : @cpu.peek_raw(:imem_addr),
+          pc: cur_pc,
           priv: @has_irq_pins ? @cpu.peek_raw(:priv_mode) : 3,
           exit_code: code,
           uart_output: @bus.uart_output
@@ -187,6 +203,11 @@ module RRV
             r = Regexp.last_match(1).to_i
             b = Regexp.last_match(2).to_i
             map[r][b] = dff.q_wire if map.key?(r)
+          end
+        end
+        (1..31).each do |r|
+          if map[r].any?(&:nil?)
+            raise RuntimeError, "Missing RegFile32 DFF wires for x#{r} in netlist #{@netlist.name}"
           end
         end
         map

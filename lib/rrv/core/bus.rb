@@ -142,6 +142,9 @@ module RRV
     # 一致比較回路: self == other のとき 1 (Wire) を返す
     def eq(other)
       if other.is_a?(Integer)
+        if other < 0 || other >= (1 << width)
+          raise ArgumentError, "Integer constant #{other} (0x#{other.to_s(16)}) out of range for #{width}-bit Bus (0..#{(1 << width) - 1})"
+        end
         terms = @wires.each_with_index.map { |w, i| ((other >> i) & 1) == 1 ? w : ~w }
         return Bus.new(terms, @builder).reduce_and
       end

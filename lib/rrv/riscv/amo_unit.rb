@@ -44,6 +44,7 @@ module RRV
       output :is_lr
       output :is_sc
       output :is_amo_rmw
+      output :in_phase1      # AMO Phase 1 実行中 (割り込み抑止用)
       output :busy           # AMO Phase 0 の間 CPU の PC/RegFile コミットを待機させる
       output :mem_re         # データメモリ読み出し要求 (LR または AMO Phase 0)
       output :mem_we         # データメモリ書き込み要求 (SC ヒット時 または AMO Phase 1)
@@ -143,6 +144,7 @@ module RRV
                 is_lr: lr_req,
                 is_sc: sc_req,
                 is_amo_rmw: amo_req,
+                in_phase1: amo_p1 & (~reset),
                 busy: amo_p0 & (~reset),
                 mem_re: (lr_req | amo_p0) & (~reset),
                 mem_we: ((sc_req & sc_hit) | amo_p1) & (~reset),

@@ -187,8 +187,9 @@ module RRV
         amo_valid_w.assign(amo.valid_op)
 
         # --- 通常 LOAD / STORE アライナと MMU への仮想メモリアクセス要求結線 ---
-        # 上流で確定する例外 (非同期割り込み・不正命令・アライメント違反) がある場合はメモリアクセス自体を抑止する
-        pre_mem_abort = irq_pending_w | dec.illegal_inst | if_misaligned | addr_misaligned
+        # 上流で確定する例外 (非同期割り込み・IF Page Fault・不正命令・アライメント違反) がある場合はメモリアクセス自体を抑止する
+        # (※ mmu.mmu_stall は da_miss 経由で raw_re/raw_we に依存するため、ここには絶対に含めない)
+        pre_mem_abort = irq_pending_w | mmu.exc_if_page_fault | dec.illegal_inst | if_misaligned | addr_misaligned
         allow_mem_req = not_reset & not_ext_stall & (~pre_mem_abort)
 
         raw_re     = (dec.is_load | amo.mem_re) & allow_mem_req
@@ -227,6 +228,7 @@ module RRV
           name: "csr",
           reset: reset,
           commit_en: commit_ready,
+          irq_inhibit: amo.in_phase1,
           pc: pc,
           inst: inst,
           is_csr: dec.is_csr,
@@ -254,9 +256,8 @@ module RRV
           irq_seip: irq_seip
         )
 
-        # AMO Phase 1 実行中の 1 サイクルのみ非同期割り込みを次命令境界まで待たせる
-        amo_in_p1 = dec.is_atomic & amo.is_amo_rmw & (~amo.busy)
-        irq_pending_w.assign(csr_unit.irq_pending & (~amo_in_p1))
+        # AMO Phase 1 中の割り込み抑止は CsrTrapUnit32 内部の irq_inhibit と同期させる
+        irq_pending_w.assign(csr_unit.irq_pending)
         take_trap_w.assign(csr_unit.take_trap)
         do_xret_w.assign(csr_unit.do_xret)
 

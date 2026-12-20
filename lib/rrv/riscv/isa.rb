@@ -42,7 +42,6 @@ module RRV
         @base_addr = base_addr
         @items = [] # Integer (確定ワード) または Proc (ラベル解決用)
         @labels = {}
-        @data_bytes = []
       end
 
       def current_pc
@@ -112,9 +111,9 @@ module RRV
       def xori(rd, rs1, imm)  = emit_i(0x13, 0b100, rd, rs1, imm)
       def ori(rd, rs1, imm)   = emit_i(0x13, 0b110, rd, rs1, imm)
       def andi(rd, rs1, imm)  = emit_i(0x13, 0b111, rd, rs1, imm)
-      def slli(rd, rs1, sh)   = emit_i(0x13, 0b001, rd, rs1, sh & 0x1F)
-      def srli(rd, rs1, sh)   = emit_i(0x13, 0b101, rd, rs1, sh & 0x1F)
-      def srai(rd, rs1, sh)   = emit_i(0x13, 0b101, rd, rs1, (sh & 0x1F) | 0x400)
+      def slli(rd, rs1, sh)   = word32(encode_i(0x13, 0b001, reg(rd), reg(rs1), validate_shamt!(sh)))
+      def srli(rd, rs1, sh)   = word32(encode_i(0x13, 0b101, reg(rd), reg(rs1), validate_shamt!(sh)))
+      def srai(rd, rs1, sh)   = word32(encode_i(0x13, 0b101, reg(rd), reg(rs1), validate_shamt!(sh) | 0x400))
 
       # --- LOAD ---
       def lb(rd, rs1, offset = 0)  = emit_i(0x03, 0b000, rd, rs1, offset)
@@ -152,9 +151,9 @@ module RRV
       def mret    = word32(0x3020_0073)
       def sfence_vma(rs1 = :x0, rs2 = :x0) = emit_r(0x73, 0b000, 0b0001001, :x0, rs1, rs2)
 
-      def csrrw(rd, csr_id, rs1)  = emit_i(0x73, 0b001, rd, rs1, resolve_csr(csr_id))
-      def csrrs(rd, csr_id, rs1)  = emit_i(0x73, 0b010, rd, rs1, resolve_csr(csr_id))
-      def csrrc(rd, csr_id, rs1)  = emit_i(0x73, 0b011, rd, rs1, resolve_csr(csr_id))
+      def csrrw(rd, csr_id, rs1)  = word32(encode_i(0x73, 0b001, reg(rd), reg(rs1), resolve_csr(csr_id)))
+      def csrrs(rd, csr_id, rs1)  = word32(encode_i(0x73, 0b010, reg(rd), reg(rs1), resolve_csr(csr_id)))
+      def csrrc(rd, csr_id, rs1)  = word32(encode_i(0x73, 0b011, reg(rd), reg(rs1), resolve_csr(csr_id)))
       def csrrwi(rd, csr_id, imm) = word32(encode_i(0x73, 0b101, reg(rd), imm & 0x1F, resolve_csr(csr_id)))
       def csrrsi(rd, csr_id, imm) = word32(encode_i(0x73, 0b110, reg(rd), imm & 0x1F, resolve_csr(csr_id)))
       def csrrci(rd, csr_id, imm) = word32(encode_i(0x73, 0b111, reg(rd), imm & 0x1F, resolve_csr(csr_id)))
@@ -273,11 +272,25 @@ module RRV
         opcode | (rd_i << 7) | (f3 << 12) | (rs1_i << 15) | ((imm & 0xFFF) << 20)
       end
 
+      def validate_shamt!(sh)
+        raise ArgumentError, "Shift amount #{sh} out of range 0..31" if sh < 0 || sh > 31
+
+        sh
+      end
+
+      def validate_imm12_signed!(imm)
+        raise ArgumentError, "12-bit signed immediate #{imm} out of range -2048..2047" if imm < -2048 || imm > 2047
+
+        imm
+      end
+
       def emit_i(opcode, f3, rd, rs1, imm)
+        validate_imm12_signed!(imm)
         word32(encode_i(opcode, f3, reg(rd), reg(rs1), imm))
       end
 
       def emit_s(opcode, f3, rs1, rs2, imm)
+        validate_imm12_signed!(imm)
         u = imm & 0xFFF
         low = u & 0x1F
         high = (u >> 5) & 0x7F

@@ -14,7 +14,14 @@ options = {
 
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: ruby bin/rrv-sim [options] [program.bin]"
-  opts.on("--core CORE", "CPU core: rv32ima (default) or rv32i") { |v| options[:core] = v.to_sym }
+  opts.on("--core CORE", "CPU core: rv32ima (default) or rv32i") do |v|
+    sym = v.to_sym
+    unless RRV::Soc::Runner::VALID_CORES.include?(sym)
+      warn "Error: Invalid --core #{v.inspect} (expected one of #{RRV::Soc::Runner::VALID_CORES.join(', ')})"
+      exit 1
+    end
+    options[:core] = sym
+  end
   opts.on("--ram-kb KB", Integer, "RAM size in KB (default: 1024)") { |v| options[:ram_kb] = v }
   opts.on("--disk FILE", "VirtIO-blk disk image file") { |v| options[:disk] = v }
   opts.on("--max-cycles N", Integer, "Maximum cycles to run (default: 5000000)") { |v| options[:max_cycles] = v }
